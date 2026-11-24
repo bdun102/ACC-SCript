@@ -801,7 +801,7 @@ do
     tabLayout.Parent = tabC
     DS.pad(tabC, 10, 4, 10, 4)
 
-    local tabNames = { "Cards", "Tower", "Auto Tower", "Star Trial", "Opener", "Figurines", "Market", "Raid", "Fish", "Gems", "Exchange", "Collect", "HUD", "Spy", "Settings" }
+    local tabNames = { "Cards", "Tower", "Auto Tower", "Star Trial", "Opener", "Figurines", "Market", "Raid", "Fish", "Gems", "Exchange", "Collect", "Voyage", "HUD", "Spy", "Settings" }
     for i, name in ipairs(tabNames) do
         local b = DS.new("TextButton", tabC, { Size = U2(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = i, BackgroundColor3 = T.surface3, Text = name, Font = F_GB, TextSize = 12 })
         DS.corner(b, 8) DS.pad(b, 12, 0, 12, 0)
@@ -822,7 +822,7 @@ do
     for i, btn in ipairs(tBtns) do btn.MouseButton1Click:Connect(function() selectTab(i) end) end
     selectTab(1)
 end
-local cFrame, tFrame, autoFrame, starFrame, oFrame, figFrame, mktFrame, raidFrame, fFrame, gFrame, exFrame, colFrame, hudTabFrame, spyFrame, sFrame = unpack(tFrames)
+local cFrame, tFrame, autoFrame, starFrame, oFrame, figFrame, mktFrame, raidFrame, fFrame, gFrame, exFrame, colFrame, voyFrame, hudTabFrame, spyFrame, sFrame = unpack(tFrames)
 
 minBtn.MouseButton1Click:Connect(function() mFrame.Visible = false sqBtn.Visible = true end)
 sqBtn.MouseButton1Click:Connect(function()
@@ -3300,6 +3300,29 @@ local function bOpener(pFrame, sData)
         end
     end
 
+    -- re-read the bag: refresh every count label and untick packs that are no longer owned (never ticks anything new)
+    local function rescanBag()
+        local packsData = getLiveData("Packs")
+        if type(packsData) ~= "table" then return end
+        for pN, pD in pairs(SData) do
+            local anyLeft = false
+            for bName, sel in pairs(pD.items) do
+                local owned = tonumber(packsData[bName]) or 0
+                if sel and owned <= 0 then pD.items[bName] = false sel = false end
+                if sel then anyLeft = true end
+                local btn = BundleBtnMap[bName]
+                if btn then
+                    btn.Text = "   ↳ " .. (sel and "[X] " or "[ ] ") .. bName .. (owned > 0 and (" (" .. owned .. ")") or "")
+                    btn.TextColor3 = sel and C3(40,200,120) or C3(150,150,150)
+                end
+            end
+            pD.isSelected = anyLeft
+            pD.cBtn.Text = (anyLeft and " [X] " or " [ ] ") .. pN
+            pD.cBtn.TextColor3 = anyLeft and C3(40,200,120) or C3(200,200,200)
+        end
+        if SaveState then SaveState() end
+    end
+
     -- mutation filter for the queue (set by the dropdown below)
     local MUT_OPTS = { "All mutations", "Regular", "Gold", "Emerald", "Void", "Diamond", "Rainbow" }
     local mutFilterInp
@@ -3364,6 +3387,16 @@ local function bOpener(pFrame, sData)
     local opScanBtn = DS.btn(rPnl, "Scan Bag & Queue", "info", 20, 36)
     local failQ = false
     local failQBtn = DS.switch(rPnl, "[ ] Add failed star-trial cards' packs to queue", 21)
+    local nativeOn = true
+    local NATIVE_TXT = "Use the game's own Auto-Play (no teleporting, needs the Auto-Play gamepass)"
+    local nativeBtn = DS.switch(rPnl, "[X] " .. NATIVE_TXT, 19)
+    nativeBtn.BackgroundColor3 = C3(40,200,120)
+    nativeBtn.MouseButton1Click:Connect(function()
+        nativeOn = not nativeOn
+        nativeBtn.Text = (nativeOn and "[X] " or "[ ] ") .. NATIVE_TXT
+        nativeBtn.BackgroundColor3 = nativeOn and C3(40,200,120) or C3(50,50,50)
+        if SaveConfig then SaveConfig() end
+    end)
     local failQNow = DS.btn(rPnl, "Queue packs with failed cards now", "info", 22, 30)
     local failQLbl = DS.status(rPnl, "Failed-card packs: (none saved)", 23)
     local function failPackNames()
@@ -3559,6 +3592,107 @@ local function bOpener(pFrame, sData)
         return false
     end
 
+    -- NATIVE MODE: the game's server-side Auto-Play places and opens the packs itself. We only choose which (max 8) and
+    -- keep the list topped up as packs run out. Your own Auto-Play settings are put back when this stops.
+    local function nativeRun(aQ)
+        local function fire(...)
+            local a = {...}
+            pcall(function() opCardEvt:FireServer(table.unpack(a)) end)
+        end
+        local function listCopy(t)
+            local r = {}
+            if type(t) == "table" then for _, v in ipairs(t) do r[#r + 1] = v end end
+            return r
+        end
+        local function has(t, v) for _, x in ipairs(t) do if x == v then return true end end return false end
+        local function placedCount()
+            local p = getLiveData("PacksPlaced")
+            return type(p) == "table" and #p or 0
+        end
+        local origPacks = listCopy(getLiveData("AutoPlacePacks"))
+        local origPlace, origOpen = getLiveData("AutoPlace") == true, getLiveData("AutoOpen") == true
+        local lastT = {}
+        local function ensure(key, remoteName, want)
+            if (getLiveData(key) == true) ~= want and os.clock() - (lastT[key] or -99) > 3 then
+                lastT[key] = os.clock()
+                fire(remoteName)
+            end
+        end
+        local idleSince, scanAt = nil, 0
+        -- potions: fire a big burst when the plot is full, then let Auto Open work through the packs
+        local POT_BURST = 45
+        local armed, armedAt, lastPlaced, stable = true, 0, -1, 0
+        local sawRise = false
+        local function burst(why)
+            local potName = stripTags(opPotInp.Text)
+            if potName == "" or not opPotEvt then return end
+            sLbl.Text = "Plot " .. why .. " - firing " .. POT_BURST .. " potions..."
+            for i = 1, POT_BURST do
+                pcall(function() opPotEvt:FireServer("Apply10", potName) end)
+                if i % 5 == 0 then task.wait() end
+            end
+        end
+        while isOpener and mFrame:IsDescendantOf(game) do
+            local want = {}
+            for _, t in ipairs(aQ) do
+                if #want >= 8 then break end
+                if getOwnedPackCount(t.Item) > 0 and not has(want, t.Item) then want[#want + 1] = t.Item end
+            end
+            local curL = listCopy(getLiveData("AutoPlacePacks"))
+            local changed = false
+            for _, c in ipairs(curL) do
+                if not has(want, c) then fire("RemoveAutoPlay", c) changed = true task.wait(0.12) end
+            end
+            for _, w in ipairs(want) do
+                if not has(curL, w) then fire("AddAutoPlay", w) changed = true task.wait(0.12) end
+            end
+            ensure("AutoOpen", "ToggleAutoOpen", true)
+            do
+                local pc = placedCount()
+                local cap = tonumber(getLiveData("MaxPlacements")) or 100
+                stable = (pc == lastPlaced and pc > 0) and stable + 1 or 0
+                if pc > lastPlaced and lastPlaced >= 0 then sawRise = true end
+                lastPlaced = pc
+                local full = pc >= cap - 1 or (#want > 0 and stable >= 3 and pc >= cap * 0.6) or (#want == 0 and pc > 0 and stable >= 2)
+                if armed and full then
+                    burst(pc .. "/" .. cap)
+                    armed, armedAt, sawRise = false, os.clock(), false
+                elseif not armed and ((pc <= cap * 0.4 and sawRise) or os.clock() - armedAt > 25) then
+                    armed = true   -- packs have opened (or enough time passed); next full plot gets potions again
+                end
+            end
+            if #want > 0 then
+                idleSince = nil
+                ensure("AutoPlace", "ToggleAutoPlace", true)
+                sLbl.Text = string.format("Game Auto-Play: %d pack type(s) on, %d placed, now %s (%d left)", #want, placedCount(), want[1], getOwnedPackCount(want[1]))
+            else
+                ensure("AutoPlace", "ToggleAutoPlace", false)
+                idleSince = idleSince or os.clock()
+                sLbl.Text = "Queue placed. Waiting for " .. placedCount() .. " placed pack(s) to open..."
+                if placedCount() == 0 or os.clock() - idleSince > 30 then break end
+            end
+            if os.clock() - scanAt > 6 then scanAt = os.clock() rescanBag() end
+            task.wait(changed and 0.6 or 1.5)
+        end
+        -- put the player's own Auto-Play settings back
+        lastT = {}
+        local curL = listCopy(getLiveData("AutoPlacePacks"))
+        for _, c in ipairs(curL) do if not has(origPacks, c) then fire("RemoveAutoPlay", c) task.wait(0.12) end end
+        for _, w in ipairs(origPacks) do if not has(curL, w) then fire("AddAutoPlay", w) task.wait(0.12) end end
+        ensure("AutoPlace", "ToggleAutoPlace", origPlace)
+        lastT = {}
+        ensure("AutoOpen", "ToggleAutoOpen", origOpen)
+        rescanBag()
+        if isOpener then
+            isOpener = false
+            sLbl.Text = "Finished Queue! (game Auto-Play settings restored)"
+            opBtn.Text, opBtn.BackgroundColor3 = "Start Auto-Opener", C3(40,200,120)
+            if SaveState then SaveState() end
+        else
+            sLbl.Text = "Idle (game Auto-Play settings restored)"
+        end
+    end
+
     local function setOpenerRunning(state)
         isOpener = state
         opBtn.Text = isOpener and "Stop Auto-Opener" or "Start Auto-Opener"
@@ -3586,6 +3720,14 @@ local function bOpener(pFrame, sData)
         local aQ = buildQ()
         if #aQ == 0 then isOpener = false sLbl.Text = "ERR: NO BUNDLES QUEUED" opBtn.Text, opBtn.BackgroundColor3 = "Start Auto-Opener", C3(40,200,120) if SaveState then SaveState() end return end
 
+        if nativeOn and opCardEvt and getLiveData("GamepassValues", "AutoPlay") == true then
+            if SaveState then SaveState() end
+            task.spawn(nativeRun, aQ)
+            return
+        elseif nativeOn then
+            sLbl.Text = "Auto-Play gamepass not detected - using the walking opener"
+        end
+
         local cIdx = 1
         if SaveState then SaveState() end
         
@@ -3610,6 +3752,7 @@ local function bOpener(pFrame, sData)
                 local ownedBefore = getOwnedPackCount(cT.Item)
                 if ownedBefore <= 0 then
                     uncheckBundle(cT.Item)
+                    rescanBag()
                     cIdx = cIdx + 1
                     sLbl.Text = cT.Item .. " (0 owned) -> Next"
                     task.wait(0.1)
@@ -3656,7 +3799,33 @@ local function bOpener(pFrame, sData)
                 end
                 
                 if not isOpener then hrp.CFrame = baseCFrame break end
-                
+
+                do
+                    local attempted = #dropLocations
+                    task.wait(0.3)
+                    local placed = ownedBefore - getOwnedPackCount(cT.Item)
+                    local round = 0
+                    while placed < attempted and round < 2 and isOpener and getOwnedPackCount(cT.Item) > 0 do
+                        round = round + 1
+                        sLbl.Text = "Only " .. placed .. "/" .. attempted .. " placed, retrying " .. (attempted - placed) .. " at other spots..."
+                        rescanBag()
+                        for _ = 1, attempted - placed do
+                            if not isOpener or getOwnedPackCount(cT.Item) <= 0 then break end
+                            local dropCF = gridCenterCF * CFrame.new((math.random() - 0.5) * 60, 0, (math.random() - 0.5) * 30)
+                            table.insert(dropLocations, dropCF)
+                            hrp.AssemblyLinearVelocity = Vector3.zero
+                            hrp.CFrame = dropCF
+                            task.wait(spdSec)
+                            if opCardEvt then pcall(function() opCardEvt:FireServer("Place", cT.Item) end) end
+                            task.wait(spdSec)
+                        end
+                        task.wait(0.3)
+                        placed = ownedBefore - getOwnedPackCount(cT.Item)
+                    end
+                    if placed < attempted then rescanBag() end
+                end
+                if not isOpener then hrp.CFrame = baseCFrame break end
+
                 local function getGridPrompts()
                     local list = {}
                     for _, obj in ipairs(workspace:GetDescendants()) do
@@ -3688,10 +3857,13 @@ local function bOpener(pFrame, sData)
                         uncheckBundle(cT.Item)
                         cIdx = cIdx + 1
                         sLbl.Text = cT.Item .. " Depleted!"
+                    elseif ownedAfter < ownedBefore then
+                        sLbl.Text = "Packs were placed and already opened (auto-open). Continuing..."
                     else
                         sLbl.Text = "Hotbar rejected Place! Force-clearing..."
                         ensureBundleEquipped(cT.Item, true)
                     end
+                    rescanBag()
                     hrp.CFrame = baseCFrame
                     task.wait(0.5)
                     continue
@@ -3753,6 +3925,7 @@ local function bOpener(pFrame, sData)
                     uncheckBundle(cT.Item)
                     cIdx = cIdx + 1
                 end
+                rescanBag()
                 local loopDel = tonumber(opDelInp.Text) or 1.5
                 sLbl.Text = "Waiting " .. loopDel .. "s..."
                 task.wait(loopDel)
@@ -3761,7 +3934,7 @@ local function bOpener(pFrame, sData)
     end
     opBtn.MouseButton1Click:Connect(function() setOpenerRunning(not isOpener) if SaveState then SaveState() end end)
 
-    OpenerAPI.GetConfig = function() return {potion = opPotInp.Text, amt = opAmtInp.Text, spd = opSpdInp.Text, delay = opDelInp.Text, bundlesOnly = bundlesOnly, mutFilter = mutFilterInp.Text, failQ = failQ} end
+    OpenerAPI.GetConfig = function() return {potion = opPotInp.Text, amt = opAmtInp.Text, spd = opSpdInp.Text, delay = opDelInp.Text, bundlesOnly = bundlesOnly, mutFilter = mutFilterInp.Text, failQ = failQ, native = nativeOn} end
     OpenerAPI.LoadConfig = function(cfg)
         if type(cfg) ~= "table" then return end
         if cfg.potion then opPotInp.Text = tostring(cfg.potion) end
@@ -3769,6 +3942,11 @@ local function bOpener(pFrame, sData)
         if cfg.spd then opSpdInp.Text = tostring(cfg.spd) end
         if cfg.delay then opDelInp.Text = tostring(cfg.delay) end
         for _, o in ipairs(MUT_OPTS) do if cfg.mutFilter == o then mutFilterInp.Text = o end end
+        if cfg.native ~= nil then
+            nativeOn = cfg.native == true
+            nativeBtn.Text = (nativeOn and "[X] " or "[ ] ") .. NATIVE_TXT
+            nativeBtn.BackgroundColor3 = nativeOn and C3(40,200,120) or C3(50,50,50)
+        end
         if cfg.failQ ~= nil then
             failQ = cfg.failQ == true
             failQBtn.Text = (failQ and "[X] " or "[ ] ") .. "Add failed star-trial cards' packs to queue"
@@ -4612,6 +4790,544 @@ end
 buildCollect(colFrame)
 
 -- ==========================================
+-- AUTO VOYAGE: starts a voyage whenever the ship is repaired, picks the pack, and can switch off the teleport + screens
+-- Facts from the game's own code: Voyage:FireServer("Start", pack) / ("AttackDone") / ("Exit") / ("Upgrade", name).
+-- Server events: StartVoyage, Attack, StageCleared, Results(stages, pack, rewards). Ship repair = VoyageTime + GetVoyageCooldown.
+-- ==========================================
+local VoyageAPI = {}
+local function buildVoyage(parent)
+    local page = DS.page(parent)
+    local card = DS.card(page, "Auto Voyage", "Starts a voyage as soon as the ship is repaired, with the pack you choose, and keeps repeating.", 1)
+    local runBtn = DS.btn(card, "Start Auto Voyage", "ok", 1, 40)
+    local stat = DS.status(card, "Status: Off", 2)
+    local resetBtn = DS.btn(card, "Reset voyage state (Exit + AFK off)", "info", 3, 30)
+    local MODES = { "Fixed pack (chosen below)", "Highest available pack", "Climb: first pack under stage 50, then highest", "Round robin all available packs" }
+    local PACES = { "Same speed as the game (safe)", "Fast (0.3s per attack, server may reject)", "Fastest (0.05s per attack, server may reject)" }
+    local BUYS = { "Cooldown", "Token Chance", "Rewards", "Battle Speed", "Damage", "Health", "Poster Storage", "Cheapest first" }
+    local BUYKEY = { ["Cooldown"] = "Cooldown", ["Token Chance"] = "TokenChance", ["Rewards"] = "Rewards", ["Battle Speed"] = "BattleSpeed", ["Damage"] = "Damage", ["Health"] = "Health", ["Poster Storage"] = "PosterStorage" }
+    local BUYORDER = { "Cooldown", "TokenChance", "Rewards", "BattleSpeed", "Damage", "Health", "PosterStorage" }
+    local HOOKED = { "EnterShip", "StartVoyage", "StageCleared", "JoinFromAFK", "Results", "Attack" }
+
+    local mods = {}
+    local function mod(key, getter)
+        if mods[key] == nil then
+            local ok, m = pcall(getter)
+            mods[key] = (ok and type(m) == "table") and m or false
+        end
+        return mods[key] or nil
+    end
+    local function VH() return mod("vh", function() return require(RS.Client.UI.VoyageHandler) end) end
+    local function VC() return mod("vc", function() return require(RS.Modules.Config.Core.VoyageConfig) end) end
+    local function CC() return mod("cc", function() return require(RS.Modules.Config.Core.CardConfig) end) end
+    local function RD() return mod("rd", function() return require(RF.ReplicatedData) end) end
+    local remote
+    local function getRemote()
+        if not remote then
+            local ok, r = pcall(function() return RS.Remotes.Voyage end)
+            if ok and r then remote = r end
+        end
+        return remote
+    end
+    -- log of everything that happens around a start (ACC_Voyage_Log.txt)
+    local logLines = {}
+    local function vlog(text)
+        logLines[#logLines + 1] = string.format("[%s] %s", os.date("%H:%M:%S"), text)
+        if #logLines > 400 then table.remove(logLines, 1) end
+        if writefile then pcall(writefile, "ACC_Voyage_Log.txt", table.concat(logLines, "\n")) end
+    end
+    local function show(v)
+        if type(v) ~= "table" then return tostring(v) end
+        local t = {}
+        for k, x in pairs(v) do t[#t + 1] = tostring(k) .. "=" .. (type(x) == "table" and "{..}" or tostring(x)) end
+        return "{" .. table.concat(t, ", ") .. "}"
+    end
+    local function fire(...)
+        local r = getRemote()
+        if not r then vlog("NO Voyage remote found, cannot send " .. tostring((...))) return end
+        local parts = {}
+        for _, v in ipairs({ ... }) do parts[#parts + 1] = tostring(v) end
+        if parts[1] ~= "AttackDone" then vlog("SEND " .. table.concat(parts, ", ")) end
+        pcall(r.FireServer, r, ...)
+    end
+
+    -- pack order the game uses: CardConfig.List.Packs; otherwise by page
+    local function packOrder()
+        local cc, vc = CC(), VC()
+        local list = {}
+        if cc and type(cc.List) == "table" and type(cc.List.Packs) == "table" then
+            for _, p in ipairs(cc.List.Packs) do list[#list + 1] = p end
+        elseif cc and type(cc.Packs) == "table" then
+            for p in pairs(cc.Packs) do list[#list + 1] = p end
+            table.sort(list, function(a, b)
+                local pa, pb = tonumber(cc.Packs[a].Page) or 0, tonumber(cc.Packs[b].Page) or 0
+                if pa ~= pb then return pa < pb end
+                return a < b
+            end)
+        end
+        local maxPage = vc and vc.Data and tonumber(vc.Data.PackLayout)
+        local out = {}
+        for _, p in ipairs(list) do
+            local cfg = cc and cc.Packs and cc.Packs[p]
+            if cfg and (not maxPage or not tonumber(cfg.Page) or tonumber(cfg.Page) <= maxPage) then out[#out + 1] = p end
+        end
+        return out
+    end
+    local function stageOf(p) return tonumber(getLiveData("VoyageStages", p)) or 0 end
+    local function stageReq() local vc = VC() return (vc and vc.Data and tonumber(vc.Data.StageReq)) or 50 end
+    -- can you start a voyage with this pack right now? (owns a card of it, and the previous pack reached the required stage)
+    local function available(p, order)
+        local cc = CC()
+        local cfg = cc and cc.Packs and cc.Packs[p]
+        if not cfg then return false, "unknown pack" end
+        local cards = getLiveData("Cards")
+        if type(cards) ~= "table" then return false, "waiting for your cards" end
+        local owned = false
+        if type(cc.GetCardsInPack) == "function" then
+            local ok, n = pcall(cc.GetCardsInPack, cards, cfg.List)
+            if ok and type(n) == "number" then owned = n > 0 end
+        end
+        if not owned then
+            for k, v in pairs(cfg.List or {}) do
+                local name = type(k) == "string" and k or v
+                if cards[name] then owned = true break end
+            end
+        end
+        if not owned then return false, "no cards of " .. p end
+        local idx = table.find(order, p) or 1
+        if idx > 1 and p ~= "Pirate" then
+            local prev = order[idx - 1]
+            if stageOf(prev) < stageReq() then return false, string.format("needs stage %d in %s (has %d)", stageReq(), prev, stageOf(prev)) end
+        end
+        return true
+    end
+    local function availableList()
+        local order, out = packOrder(), {}
+        for _, p in ipairs(order) do if available(p, order) then out[#out + 1] = p end end
+        return out, order
+    end
+
+    local initial = {}
+    for _, p in ipairs(packOrder()) do initial[#initial + 1] = p end
+    if #initial == 0 then initial = { "Pirate" } end
+    local modeInp = DS.dropdown(card, "Which pack to send", MODES, MODES[2], 3)
+    local packInp = DS.dropdown(card, "Pack for 'Fixed pack'", initial, table.find(initial, "Pirate") and "Pirate" or initial[1], 4)
+    local blockBtn = DS.switch(card, "[X] Block the voyage teleport + screens", 5)
+    local paceInp = DS.dropdown(card, "Attack pace (only while blocking)", PACES, PACES[1], 6)
+    local hopBtn = DS.switch(card, "[X] Hop to the voyage dock for each start, then back", 5.5)
+    local buyBtn = DS.switch(card, "[ ] Spend voyage tokens on upgrades", 7)
+    local buyInp = DS.dropdown(card, "Upgrade to buy first", BUYS, BUYS[1], 8)
+
+    local running, runId = false, 0
+    local blockOn, buyOn, hopOn = true, false, true
+    local rr = 0
+    local st = { voyages = 0, stages = 0, best = 0, tokens = 0, posters = 0, bought = 0, refused = 0, starts = 0,
+        busy = false, gotStart = false, notify = "", lastEv = 0, startedAt = 0, lastResult = -100, pack = nil, stage = 0, last = "-", note = "" }
+    local function paint(btn, label, v)
+        btn.Text = (v and "[X] " or "[ ] ") .. label
+        btn.BackgroundColor3 = v and C3(40, 200, 120) or C3(50, 50, 50)
+    end
+    local L_BLOCK, L_BUY, L_HOP = "Block the voyage teleport + screens", "Spend voyage tokens on upgrades", "Hop to the voyage dock for each start, then back"
+
+    local function modeIndex()
+        for i, m in ipairs(MODES) do if m == modeInp.Text then return i end end
+        return 2
+    end
+    local function choose()
+        local avail, order = availableList()
+        local idx = modeIndex()
+        if idx == 1 then
+            local want = packInp.Text
+            if table.find(avail, want) then return want end
+            local _, why = available(want, order)
+            return nil, "Chosen pack not available: " .. tostring(why)
+        end
+        if #avail == 0 then return nil, "No pack available yet" end
+        if idx == 2 then return avail[#avail] end
+        if idx == 3 then
+            for _, p in ipairs(avail) do if stageOf(p) < stageReq() then return p end end
+            return avail[#avail]
+        end
+        rr = rr % #avail + 1
+        return avail[rr]
+    end
+
+    local function shipLeft()
+        local vt = tonumber(getLiveData("VoyageTime"))
+        local vc, rd = VC(), RD()
+        if not vt or not vc then return nil end
+        local cd
+        pcall(function()
+            local rep = rd and rd.GetReplica and rd.GetReplica()
+            cd = vc.GetVoyageCooldown(rep)
+        end)
+        if type(cd) ~= "number" then cd = (vc.Data and tonumber(vc.Data.VoyageCooldown)) or 300 end
+        local now = workspace:GetServerTimeNow()
+        local left = cd - (now - vt)
+        if st.localStart then left = math.max(left, cd - (now - st.localStart)) end
+        return math.max(left, 0), cd
+    end
+    local function mmss(s) s = math.max(math.ceil(s), 0) return string.format("%d:%02d", s // 60, s % 60) end
+
+    -- ===== block the forced teleport and the voyage screens =====
+    -- The game looks these functions up by name when the server sends an event, so replacing them is enough (no hooks).
+    local orig = {}
+    local function paceDelay()
+        local idx = table.find(PACES, paceInp.Text) or 1
+        if idx == 3 then return 0.05 end
+        if idx == 2 then return 0.3 end
+        local bs = tonumber(getLiveData("VoyageUpgrades", "BattleSpeed")) or 0
+        local vc = VC()
+        local buff = (vc and vc.Upgrades and vc.Upgrades.BattleSpeed and tonumber(vc.Upgrades.BattleSpeed.Buff)) or 0.02
+        return 0.9 / (1 + bs * buff) + 0.1
+    end
+    local function applyBlock(on)
+        local vh = VH()
+        if not vh then return end
+        if on then
+            if next(orig) == nil then for _, k in ipairs(HOOKED) do orig[k] = vh[k] end end
+            vh.EnterShip = function() end
+            vh.StartVoyage = function()
+                pcall(function()
+                    local function H(name) return mod("h" .. name, function() return require(RS.Client.UI[name]) end) end
+                    local stH, gH, fH = H("StarTrialHandler"), H("GalleryHandler"), H("FishHandler")
+                    if stH and stH.CancelAFKRejoin then stH.CancelAFKRejoin() end
+                    if gH and gH.InGallery == true then vlog("leaving the gallery like the game does") gH.ExitGallery(gH.Plot, true) end
+                    if fH and fH.InFishingArea == true then vlog("leaving the fishing area like the game does") fH.ExitFishingArea(false) end
+                end)
+            end
+            vh.StageCleared = function() end
+            vh.JoinFromAFK = function() end
+            vh.Results = function() vh.InBattle = false end
+            -- AttackDone is sent from our own event listener (onEvent), which is known to fire; the game's handler is silenced
+            vh.Attack = function() end
+        else
+            for k, f in pairs(orig) do vh[k] = f end
+            for k in pairs(orig) do orig[k] = nil end
+        end
+    end
+
+    -- ===== what the server tells us =====
+    local function onEvent(action, a, b, c, ...)
+        local now = os.clock()
+        if action == "StartVoyage" then
+            st.atkSeen, st.atkSent = 0, 0
+            local vh = VH and VH()
+            vlog(string.format("STATE script running=%s block=%s attackHooked=%s startedByScript=%s AFKVoyage=%s pace=%s", tostring(running), tostring(blockOn), tostring(vh ~= nil and next(orig) ~= nil and vh.Attack ~= orig.Attack), tostring(running and os.clock() - (st.startedAt or -99) < 20), tostring(LP:GetAttribute("AFKVoyage")), tostring(paceInp.Text)))
+        end
+        if action == "Attack" then
+            st.atkSeen = (st.atkSeen or 0) + 1
+            if blockOn then
+                local n = st.atkSeen
+                task.spawn(function()
+                    local okD, d = pcall(paceDelay)
+                    if not okD or type(d) ~= "number" then vlog("pace delay failed (" .. tostring(d) .. "), using 1.0s") d = 1.0 end
+                    task.wait(d)
+                    if n <= 3 or n % 25 == 0 then vlog("SEND AttackDone #" .. n .. " (after " .. string.format("%.2f", d) .. "s)") end
+                    fire("AttackDone")
+                end)
+            end
+        end
+        if action ~= "Attack" or st.atkSeen <= 3 or st.atkSeen % 25 == 0 then
+            local parts = { tostring(action), show(a), show(b), show(c) }
+            for _, v in ipairs({ ... }) do parts[#parts + 1] = show(v) end
+            vlog("EVENT" .. (action == "Attack" and (" #" .. st.atkSeen) or "") .. " " .. table.concat(parts, " | "))
+        end
+        if action == "StartVoyage" or action == "Attack" or action == "StageCleared" then
+            st.lastEv, st.busy = now, true
+            if action == "StartVoyage" then
+                st.gotStart = true
+                if not st.localStart or workspace:GetServerTimeNow() - st.localStart > 5 then st.localStart = workspace:GetServerTimeNow() end
+            end
+            local n = tonumber(action == "StageCleared" and a or nil)
+            if n then st.stage = n end
+        elseif action == "Results" then
+            local stages = tonumber(a) or 0
+            local tokens, posters = 0, 0
+            if type(c) == "table" then
+                for k, n in pairs(c) do
+                    n = tonumber(n) or 0
+                    if k == "VoyageTokens" then tokens = n
+                    elseif not tostring(k):find("Scroll") then posters = posters + n end
+                end
+            end
+            st.busy, st.gotStart, st.lastResult = false, false, now
+            st.voyages, st.stages, st.tokens, st.posters = st.voyages + 1, st.stages + stages, st.tokens + tokens, st.posters + posters
+            if stages > st.best then st.best = stages end
+            st.last = string.format("%s: %d stages, +%d tokens, +%d posters", tostring(b), stages, tokens, posters)
+        end
+    end
+    local listening = false
+    local function ensureListener()
+        if listening then return end
+        local r = getRemote()
+        if r then
+            listening = true
+            r.OnClientEvent:Connect(onEvent)
+        end
+    end
+    ensureListener()
+
+    -- the server shows its refusal reason as a notification; keep the last one seen right after a start
+    pcall(function()
+        RS.Remotes.Notify.OnClientEvent:Connect(function(...)
+            local t = {}
+            for _, v in ipairs({ ... }) do t[#t + 1] = show(v) end
+            local msg = (table.concat(t, " "):gsub("<[^>]+>", ""))
+            vlog("NOTIFY " .. msg)
+            if os.clock() - st.startedAt < 8 then st.notify = msg end
+        end)
+    end)
+    -- the game's own Start button is only reachable at the voyage dock, and the teleport config has a 40 stud trigger distance,
+    -- so the server probably checks you are there. Hop to the dock for the start, then back to where you were.
+    local function dockCF()
+        local ok, cf = pcall(function() return require(RS.Modules.Config.Core.TeleportConfig).ZoneDestinations.Voyage end)
+        if ok and cf then return cf end
+        return CFrame.new(-365.440002, -111.54422, -210.020004, -1, 0, 0, 0, 1, 0, 0, 0, -1)
+    end
+    local function rootPart()
+        local c = LP.Character
+        return c and (c:FindFirstChild("HumanoidRootPart") or c.PrimaryPart)
+    end
+    local function hop()
+        if not hopOn then return nil end
+        local r = rootPart()
+        if not r then return nil end
+        local target = dockCF()
+        local ok, far = pcall(function() return (r.Position - target.Position).Magnitude > 30 end)
+        if not ok or not far then return nil end
+        local from = r.CFrame
+        r.CFrame = target
+        task.wait(0.8)
+        return function()
+            local r2 = rootPart()
+            if r2 then r2.CFrame = from end
+        end
+    end
+
+    -- ===== upgrades =====
+    local lastBuy = 0
+    local function tryBuy()
+        local vc = VC()
+        if not vc or type(vc.Upgrades) ~= "table" or type(vc.GetUpgradeCost) ~= "function" then return end
+        if os.clock() - lastBuy < 2 then return end
+        local tokens = tonumber(getLiveData("VoyageTokens")) or 0
+        local function info(key)
+            local u = vc.Upgrades[key]
+            if not u then return nil end
+            local lvl = tonumber(getLiveData("VoyageUpgrades", key)) or 0
+            if lvl >= (tonumber(u.MaxLevel) or 0) then return nil end
+            local ok, cost = pcall(vc.GetUpgradeCost, lvl + 1)
+            if not ok or type(cost) ~= "number" then return nil end
+            return cost
+        end
+        local order = {}
+        if buyInp.Text == "Cheapest first" then
+            for _, k in ipairs(BUYORDER) do local c = info(k) if c then order[#order + 1] = { k, c } end end
+            table.sort(order, function(x, y) return x[2] < y[2] end)
+            order = { order[1] }
+        else
+            local first = BUYKEY[buyInp.Text]
+            for _, k in ipairs({ first, table.unpack(BUYORDER) }) do
+                local c = info(k)
+                if c then order[#order + 1] = { k, c } break end
+            end
+        end
+        local pick = order[1]
+        if pick and tokens >= pick[2] then
+            lastBuy = os.clock()
+            st.bought = st.bought + 1
+            fire("Upgrade", pick[1])
+        end
+    end
+
+    -- ===== the loop =====
+    local function refresh()
+        local lines = { "Status: " .. (running and "Running" or "Off") }
+        local left, cd = shipLeft()
+        if left == nil then lines[#lines + 1] = "Ship: waiting for game data"
+        elseif left > 0 then lines[#lines + 1] = string.format("Ship: repairing, ready in %s (repair time %s)", mmss(left), mmss(cd))
+        else lines[#lines + 1] = "Ship: ready" end
+        if st.busy then lines[#lines + 1] = string.format("Now: voyage with %s, stage %d", tostring(st.pack or "?"), st.stage)
+        elseif running and st.note ~= "" then lines[#lines + 1] = "Now: " .. st.note end
+        lines[#lines + 1] = string.format("Done: %d voyages, %d stages, best %d, +%d tokens, +%d posters", st.voyages, st.stages, st.best, st.tokens, st.posters)
+        local posters = getLiveData("Posters")
+        local vc, rd = VC(), RD()
+        if type(posters) == "table" and vc and type(vc.GetTotalPosterStorage) == "function" then
+            local ok, cap = pcall(function() return vc.GetTotalPosterStorage(rd and rd.GetReplica and rd.GetReplica()) end)
+            if ok and type(cap) == "number" then
+                lines[#lines + 1] = string.format("Posters: %d/%d%s", #posters, cap, #posters >= cap and "  FULL - no posters will drop" or "")
+            end
+        end
+        local tk = getLiveData("VoyageTokens")
+        if tk then lines[#lines + 1] = string.format("Voyage tokens: %s (bought %d upgrades)", tostring(tk), st.bought) end
+        if st.refused > 0 then
+            lines[#lines + 1] = "Start refused " .. st.refused .. " times" .. (st.notify ~= "" and (". Server said: " .. st.notify) or "")
+        end
+        lines[#lines + 1] = "Last: " .. st.last
+        stat.Text = table.concat(lines, "\n")
+    end
+
+    local stepping = false
+    local function step()
+        if stepping then return end
+        stepping = true
+        local ok, err = pcall(function()
+            local now = os.clock()
+            ensureListener()
+            st.stepBody(now)
+        end)
+        stepping = false
+        if not ok then vlog("step error: " .. tostring(err)) end
+    end
+    st.stepBody = function(now)
+        if buyOn and not st.busy then tryBuy() end
+        if st.busy then
+            if not st.gotStart and now - st.startedAt > 10 then
+                local vtNow = tonumber(getLiveData("VoyageTime"))
+                if vtNow and st.vtAtStart and vtNow ~= st.vtAtStart then
+                    -- the server accepted the start (it stamped a new VoyageTime) but we saw no event
+                    vlog("VoyageTime changed " .. tostring(st.vtAtStart) .. " -> " .. tostring(vtNow) .. ": the server DID accept the start, no StartVoyage event seen")
+                    st.gotStart, st.lastEv = true, now
+                    st.localStart = workspace:GetServerTimeNow()
+                    return
+                end
+                st.busy, st.refused = false, st.refused + 1
+                st.holdUntil = now + (st.refused == 1 and 6 or 20)
+                do
+                    local sv = getLiveData("VoyageSavedData")
+                    if type(sv) == "table" then
+                        vlog(string.format("server still holds a saved voyage: pack=%s stage=%s enemy=%s -> sending Exit + AFK off", tostring(sv.Pack), tostring(sv.Stage), tostring(sv.Enemy)))
+                    end
+                    -- a leftover voyage on the server (never finished) makes it refuse a new Start; Exit clears it
+                    fire("Exit")
+                    fire("AFK", false)
+                end
+                local at = {}
+                pcall(function() for k, v in pairs(LP:GetAttributes()) do at[#at + 1] = k .. "=" .. tostring(v) end end)
+                table.sort(at)
+                vlog("NO answer to Start within 10s (refused " .. st.refused .. "x); waiting 20s. Player attributes: " .. table.concat(at, ", "))
+            elseif now - st.lastEv > 45 then
+                vlog("no events for 45s after the last one; sending Exit")
+                fire("Exit")
+                st.busy, st.gotStart, st.last = false, false, "voyage got stuck, exited"
+            end
+            return
+        end
+        if now - st.lastResult < 3 then st.note = "collecting results" return end
+        local left = shipLeft()
+        if left == nil then st.note = "waiting for game data" return end
+        if left > 0 then st.note = "ship repairing" return end
+        if now < (st.holdUntil or 0) then st.note = "the server says the ship is still repairing (the game's timer can be stale), retrying shortly" return end
+        local pack, why = choose()
+        if not pack then st.note = why or "no pack available" return end
+        st.pack, st.stage, st.gotStart, st.startedAt, st.lastEv = pack, 0, false, now, now
+        st.busy, st.starts, st.note, st.notify = true, st.starts + 1, "starting " .. pack, ""
+        do
+            local vt = getLiveData("VoyageTime")
+            local _, cdv = shipLeft()
+            st.vtAtStart = tonumber(vt)
+            local at = {}
+            pcall(function() for k, v in pairs(LP:GetAttributes()) do at[#at + 1] = k .. "=" .. tostring(v) end end)
+            table.sort(at)
+            vlog(string.format("START pack=%s serverNow=%.1f VoyageTime=%s cooldown=%s stageOfPack=%d attrs: %s", pack, workspace:GetServerTimeNow(), tostring(vt), tostring(cdv), stageOf(pack), table.concat(at, ", ")))
+        end
+        fire("AFK", false)
+        local back = hop()
+        st.startedAt = os.clock()
+        fire("Start", pack)
+        if back then
+            task.spawn(function()
+                local t0 = os.clock()
+                while not st.gotStart and os.clock() - t0 < 6 do task.wait(0.2) end
+                task.wait(0.5)
+                back()
+            end)
+        end
+    end
+
+    local function setRunning(v)
+        running = v
+        runBtn.Text = v and "Stop Auto Voyage" or "Start Auto Voyage"
+        runBtn.BackgroundColor3 = v and T.danger or T.ok
+        runId = runId + 1
+        local me = runId
+        if v then
+            st.busy, st.note = false, "starting"
+            task.spawn(function()
+                while running and runId == me do
+                    pcall(step)
+                    task.wait(1)
+                end
+            end)
+        end
+        refresh()
+    end
+    runBtn.MouseButton1Click:Connect(function() setRunning(not running) if SaveState then SaveState() end end)
+    resetBtn.MouseButton1Click:Connect(function()
+        fire("Exit")
+        fire("AFK", false)
+        st.busy, st.gotStart, st.localStart, st.holdUntil, st.refused = false, false, nil, 0, 0
+        st.note = "voyage state reset (sent Exit + AFK off)"
+        local sv = getLiveData("VoyageSavedData")
+        vlog("manual reset: Exit + AFK off sent; VoyageSavedData " .. (type(sv) == "table" and ("pack=" .. tostring(sv.Pack) .. " stage=" .. tostring(sv.Stage)) or "none") .. "; AFKVoyage attr=" .. tostring(LP:GetAttribute("AFKVoyage")))
+        refresh()
+    end)
+    blockBtn.MouseButton1Click:Connect(function()
+        blockOn = not blockOn
+        paint(blockBtn, L_BLOCK, blockOn)
+        applyBlock(blockOn)
+        if SaveConfig then SaveConfig() end
+    end)
+    buyBtn.MouseButton1Click:Connect(function()
+        buyOn = not buyOn
+        paint(buyBtn, L_BUY, buyOn)
+        if SaveConfig then SaveConfig() end
+    end)
+    hopBtn.MouseButton1Click:Connect(function()
+        hopOn = not hopOn
+        paint(hopBtn, L_HOP, hopOn)
+        if SaveConfig then SaveConfig() end
+    end)
+    for _, inp in ipairs({ modeInp, packInp, paceInp, buyInp }) do
+        inp:GetPropertyChangedSignal("Text"):Connect(function() if SaveConfig then SaveConfig() end end)
+    end
+    task.spawn(function()
+        while mFrame:IsDescendantOf(game) do
+            pcall(refresh)
+            task.wait(1)
+        end
+    end)
+
+    VoyageAPI.GetConfig = function() return { mode = modeInp.Text, pack = packInp.Text, block = blockOn, hop = hopOn, pace = paceInp.Text, buy = buyOn, buyFirst = buyInp.Text } end
+    VoyageAPI.LoadConfig = function(c)
+        if type(c) ~= "table" then return end
+        if type(c.mode) == "string" and table.find(MODES, c.mode) then modeInp.Text = c.mode end
+        if type(c.pack) == "string" then packInp.Text = c.pack end
+        if type(c.pace) == "string" and table.find(PACES, c.pace) then paceInp.Text = c.pace end
+        if type(c.buyFirst) == "string" and table.find(BUYS, c.buyFirst) then buyInp.Text = c.buyFirst end
+        if c.block ~= nil then blockOn = c.block == true end
+        if c.buy ~= nil then buyOn = c.buy == true end
+        if c.hop ~= nil then hopOn = c.hop == true end
+        paint(blockBtn, L_BLOCK, blockOn) paint(buyBtn, L_BUY, buyOn) paint(hopBtn, L_HOP, hopOn)
+        applyBlock(blockOn)
+    end
+    VoyageAPI.GetState = function() return { on = running or Resume.pending.voyage == true } end
+    VoyageAPI.LoadState = function(s)
+        if type(s) ~= "table" then return end
+        if s.on == true and not running then
+            Resume.start("voyage", function() return running end, function() if not running then setRunning(true) end end)
+        elseif s.on == false then
+            Resume.cancel("voyage")
+            if running then setRunning(false) end
+        end
+    end
+    paint(blockBtn, L_BLOCK, blockOn) paint(buyBtn, L_BUY, buyOn) paint(hopBtn, L_HOP, hopOn)
+    applyBlock(blockOn)
+    setRunning(false)
+end
+buildVoyage(voyFrame)
+
+-- ==========================================
 -- 10. SETTINGS TAB & AUTO-SYNC ENGINE
 -- ==========================================
 local sPage = DS.page(sFrame)
@@ -4725,6 +5441,7 @@ function Persist.buildConfig()
         fig = Persist.safe(FigurineAPI.GetConfig),
         exchange = Persist.safe(ExchangeAPI.GetConfig),
         collect = Persist.safe(CollectAPI.GetConfig),
+        voyage = Persist.safe(VoyageAPI.GetConfig),
     }
 end
 
@@ -4741,6 +5458,7 @@ function Persist.buildState()
         opener = Persist.safe(OpenerAPI.GetState),
         fig = Persist.safe(FigurineAPI.GetState),
         exchange = Persist.safe(ExchangeAPI.GetState),
+        voyage = Persist.safe(VoyageAPI.GetState),
     }
 end
 
@@ -4776,12 +5494,13 @@ function Persist.startAutosave()
 end
 
 rstBtn.MouseButton1Click:Connect(function()
-    for _, l in ipairs({ "grader", "tower", "opener", "fig", "exchange", "raid" }) do Resume.cancel(l) end
+    for _, l in ipairs({ "grader", "tower", "opener", "fig", "exchange", "voyage", "raid" }) do Resume.cancel(l) end
     Persist.safe(GraderAPI.LoadState, {isG = false, items = {}})
     Persist.safe(TowerAPI.LoadState, {isT = false, items = {}})
     Persist.safe(OpenerAPI.LoadState, {isO = false, items = {}})
     Persist.safe(FigurineAPI.LoadState, {isF = false, items = {}})
     Persist.safe(ExchangeAPI.LoadState, {on = false})
+    Persist.safe(VoyageAPI.LoadState, {on = false})
     Persist.safe(setMarketBuyState, false)
     Persist.safe(setRaidState, false)
     Persist.safe(Persist.loadRaid, {running = false, packs = {}})
@@ -4826,6 +5545,7 @@ local function InitAccountFiles()
         try("figurine config", function() if cfg.fig then FigurineAPI.LoadConfig(cfg.fig) end end)
         try("exchange config", function() if cfg.exchange then ExchangeAPI.LoadConfig(cfg.exchange) end end)
         try("collect config", function() if cfg.collect then CollectAPI.LoadConfig(cfg.collect) end end)
+        try("voyage config", function() if cfg.voyage then VoyageAPI.LoadConfig(cfg.voyage) end end)
     end
 
     Persist.loadingCfg = false
@@ -4847,6 +5567,7 @@ local function InitAccountFiles()
             try("figurines", function() if st.fig then FigurineAPI.LoadState(st.fig) end end)
             try("star trial", function() if st.star then StarAPI.LoadState(st.star) end end)
             try("exchange", function() if st.exchange then ExchangeAPI.LoadState(st.exchange) end end)
+            try("voyage", function() if st.voyage then VoyageAPI.LoadState(st.voyage) end end)
             try("raid", function() if st.raid then Persist.loadRaid(st.raid) end end)
             task.wait(6)
         else
