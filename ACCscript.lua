@@ -277,6 +277,56 @@ function DS.fullInp(p, lblText, def, order, h)
 end
 function DS.inp(p, lblText, def, order) return DS.fullInp(p, lblText, def, order, 34) end
 
+-- slider: returns an object whose .Text is the value as text (read and write), like the text boxes it replaces. onChange runs when you let go.
+function DS.slider(p, lblText, minV, maxV, step, def, order, suffix, onChange)
+    local box = DS.new("Frame", p, { Size = U2(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order or 0 })
+    DS.vlist(box, 4)
+    local lbl = DS.label(box, "", 12, T.text2, F_GB, 1)
+    local track = DS.new("TextButton", box, { Size = U2(1, 0, 0, 22), BackgroundColor3 = T.input, Text = "", AutoButtonColor = false, LayoutOrder = 2 })
+    DS.corner(track, 8)
+    local fill = DS.new("Frame", track, { Size = U2(0, 0, 1, 0), BackgroundColor3 = T.accent })
+    DS.corner(fill, 8)
+    local value = def
+    local function fmt(v) return step >= 1 and string.format("%d", v) or string.format("%.1f", v) end
+    local function snap(v)
+        v = math.floor(v / step + 0.5) * step
+        return math.max(minV, math.min(maxV, v))
+    end
+    local function render()
+        lbl.Text = lblText .. ": " .. fmt(value) .. (suffix or "")
+        fill.Size = U2(math.max(0.02, (value - minV) / (maxV - minV)), 0, 1, 0)
+    end
+    local function fromX(x)
+        local w = math.max(1, track.AbsoluteSize.X)
+        value = snap(minV + math.max(0, math.min(1, (x - track.AbsolutePosition.X) / w)) * (maxV - minV))
+        render()
+    end
+    local dragging = false
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            fromX(input.Position.X)
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End and dragging then
+                    dragging = false
+                    if onChange then onChange(value) end
+                end
+            end)
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then fromX(input.Position.X) end
+    end)
+    value = snap(def)
+    render()
+    return setmetatable({ Frame = box }, {
+        __index = function(_, k) if k == "Text" then return fmt(value) elseif k == "Value" then return value end end,
+        __newindex = function(_, k, v)
+            if k == "Text" then local n = tonumber(v) if n then value = snap(n) render() end end
+        end,
+    })
+end
+
 -- inline dropdown: opens in the layout flow (no overlap / clipping problems). Returns the button; .Text is the value.
 function DS.dropdown(parent, labelText, options, defaultValue, order)
     local box = DS.new("Frame", parent, { Size = U2(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order or 0 })
@@ -801,7 +851,7 @@ do
     tabLayout.Parent = tabC
     DS.pad(tabC, 10, 4, 10, 4)
 
-    local tabNames = { "Cards", "Tower", "Auto Tower", "Star Trial", "Opener", "Figurines", "Market", "Raid", "Fish", "Gems", "Exchange", "Collect", "Voyage", "HUD", "Spy", "Settings" }
+    local tabNames = { "Cards", "Tower", "Auto Tower", "Star Trial", "Opener", "Figurines", "Market", "Raid", "Fish", "Gems", "Exchange", "Collect", "Voyage", "Xmas", "HUD", "Spy", "Settings" }
     for i, name in ipairs(tabNames) do
         local b = DS.new("TextButton", tabC, { Size = U2(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = i, BackgroundColor3 = T.surface3, Text = name, Font = F_GB, TextSize = 12 })
         DS.corner(b, 8) DS.pad(b, 12, 0, 12, 0)
@@ -822,7 +872,7 @@ do
     for i, btn in ipairs(tBtns) do btn.MouseButton1Click:Connect(function() selectTab(i) end) end
     selectTab(1)
 end
-local cFrame, tFrame, autoFrame, starFrame, oFrame, figFrame, mktFrame, raidFrame, fFrame, gFrame, exFrame, colFrame, voyFrame, hudTabFrame, spyFrame, sFrame = unpack(tFrames)
+local cFrame, tFrame, autoFrame, starFrame, oFrame, figFrame, mktFrame, raidFrame, fFrame, gFrame, exFrame, colFrame, voyFrame, xmasFrame, hudTabFrame, spyFrame, sFrame = unpack(tFrames)
 
 minBtn.MouseButton1Click:Connect(function() mFrame.Visible = false sqBtn.Visible = true end)
 sqBtn.MouseButton1Click:Connect(function()
@@ -1134,15 +1184,21 @@ local function executeMarketBuyAll(reason, force)
         marketBuyCount = marketBuyCount + 1
         mktStat.Text = string.format("Bought All (%s) | Total Restocks: %d | next in about %ds", reason or "Refresh", marketBuyCount, stockInterval)
     end
+    -- second sweep: if the first one landed a moment before the server finished filling the shop, this catches the rest
+    task.wait(1.5)
+    pcall(function() stockEvt:FireServer("BuyAll") end)
 end
 
+local prevStockT = nil
 if updateStockTimeEvt then
     updateStockTimeEvt.OnClientEvent:Connect(function(timeLeft)
-        if not isMarketBuyAll then return end
-        -- When stock timer resets (high value or <= 1s rollover), trigger BuyAll
         local t = tonumber(timeLeft)
-        if t and t > stockInterval then stockInterval = math.floor(t + 0.5) end
-        if t and (t <= 1 or t >= stockInterval - 5) then
+        local before = prevStockT
+        prevStockT = t
+        if not isMarketBuyAll or not t then return end
+        if t > stockInterval then stockInterval = math.floor(t + 0.5) end
+        -- buy AFTER the restock: the countdown jumps back up. (Buying when it reaches 0 buys the old stock one moment before the new one arrives.)
+        if before and t > before + 5 then
             executeMarketBuyAll("Timer Reset")
         end
     end)
@@ -1975,6 +2031,46 @@ local function bTraitRoller(pFrame, sData, pcData)
     dInp.FocusLost:Connect(function() if SaveConfig then SaveConfig() end end)
     
     local stBtn = DS.btn(rPnl, "Start Roller", "ok", 315, 40)
+
+    -- failed star-trial cards: skip the ones that already carry TheChosenOne, tick the rest for the roller
+    local failTBtn = DS.btn(rPnl, "Queue failed star-trial cards (skips TheChosenOne)", "info", 330, 30)
+    local failTLbl = DS.status(rPnl, "Failed star-trial cards: " .. (next(FailedStore.cards) and "saved" or "(none saved)"), 331)
+    local function cleanTrait(v) return string.lower(string.gsub(stripTags(tostring(v or "")), "[%s_%-]", "")) end
+    local function queueFailedTrials()
+        local queued, chosen, notOwned, notInList = 0, 0, 0, 0
+        for card in pairs(FailedStore.cards) do
+            local record
+            for _, collection in ipairs({ "TowerCards", "Cards" }) do
+                record = getLiveRecord(collection, card)
+                if record then break end
+            end
+            if not record then
+                notOwned = notOwned + 1
+            elseif cleanTrait(record.Trait) == "thechosenone" then
+                chosen = chosen + 1
+            else
+                local placed = false
+                for pN, pD in pairs(SData) do
+                    if pD.items[card] ~= nil then
+                        placed = true
+                        if not pD.items[card] then
+                            pD.items[card] = true
+                            queued = queued + 1
+                            local b = CardBtnMap[card]
+                            if b then b.Text = "   ↳ [X] " .. card .. towerSummary(card) b.TextColor3 = C3(40,200,120) end
+                        end
+                        pD.isSelected = true
+                        pD.cBtn.Text = " [X] " .. pN
+                        pD.cBtn.TextColor3 = C3(40,200,120)
+                    end
+                end
+                if not placed then notInList = notInList + 1 end
+            end
+        end
+        failTLbl.Text = string.format("Queued %d, skipped %d with TheChosenOne, %d not owned%s", queued, chosen, notOwned, notInList > 0 and (", " .. notInList .. " not in the tower list") or "")
+        if SaveState then SaveState() end
+    end
+    failTBtn.MouseButton1Click:Connect(queueFailedTrials)
     
     local anC, anP = true, true
     anBtn.MouseButton1Click:Connect(function() anC = not anC anBtn.Text, anBtn.BackgroundColor3 = anC and "[X] Auto Next Item" or "[ ] Auto Next Item", anC and C3(40,200,120) or C3(50,50,50) if SaveConfig then SaveConfig() end end)
@@ -3397,6 +3493,16 @@ local function bOpener(pFrame, sData)
         nativeBtn.BackgroundColor3 = nativeOn and C3(40,200,120) or C3(50,50,50)
         if SaveConfig then SaveConfig() end
     end)
+    local tpDropOn = true
+    local TPDROP_TXT = "Teleport-drop packs (adaptive speed), then walk back to open them"
+    local tpBtn = DS.switch(rPnl, "[X] " .. TPDROP_TXT, 17)
+    tpBtn.BackgroundColor3 = C3(40,200,120)
+    tpBtn.MouseButton1Click:Connect(function()
+        tpDropOn = not tpDropOn
+        tpBtn.Text = (tpDropOn and "[X] " or "[ ] ") .. TPDROP_TXT
+        tpBtn.BackgroundColor3 = tpDropOn and C3(40,200,120) or C3(50,50,50)
+        if SaveConfig then SaveConfig() end
+    end)
     local failQNow = DS.btn(rPnl, "Queue packs with failed cards now", "info", 22, 30)
     local failQLbl = DS.status(rPnl, "Failed-card packs: (none saved)", 23)
     local function failPackNames()
@@ -3500,12 +3606,15 @@ local function bOpener(pFrame, sData)
     local batchOptions = {} for n = 22, 1, -1 do batchOptions[#batchOptions + 1] = tostring(n) end
     local opPotInp = mkDropdown(rPnl, "Hatch Potion", potOptions, "HatchTime2", 38)
     local opAmtInp = mkDropdown(rPnl, "Batch Size (max 22)", batchOptions, "22", 92)
-    local opSpdInp = mkFullInp(rPnl, "Drop/TP Speed (ms) [Lower = Faster]", "35", 146, 28)
-    local opDelInp = mkFullInp(rPnl, "Loop Delay (Seconds)", "1.5", 200, 28)
-
-    for _, box in ipairs({opSpdInp, opDelInp}) do
-        box.FocusLost:Connect(function() if SaveConfig then SaveConfig() end end)
-    end
+    local opSpdInp = DS.slider(rPnl, "Drop/TP speed (lower = faster)", 15, 300, 5, 35, 146, " ms", function() if SaveConfig then SaveConfig() end end)
+    local opDelInp = DS.slider(rPnl, "Loop delay", 0.1, 5, 0.1, 1.5, 200, " s", function() if SaveConfig then SaveConfig() end end)
+    local function tpSl(lbl, lo, hi, st, def, ord, suf) return DS.slider(rPnl, lbl, lo, hi, st, def, ord, suf, function() if SaveConfig then SaveConfig() end end) end
+    local opCfmInp = tpSl("Drop confirm wait (lower = faster, may misread slow drops)", 40, 600, 10, 220, 150, " ms")
+    local opCapInp = tpSl("Slowest drop wait after refusals", 100, 800, 25, 400, 160, " ms")
+    local opUpInp = tpSl("Speed-up per good drop", 2, 40, 2, 20, 170, " %")
+    local opBackInp = tpSl("Slow-down per refused drop", 10, 100, 5, 35, 180, " %")
+    local opReachInp = tpSl("Open reach (studs, more = fewer teleports)", 4, 9.5, 0.5, 8.5, 190, " studs")
+    local opPotNInp = tpSl("Potions per burst", 1, 100, 1, 45, 210, "")
     
     local sLbl = DS.status(rPnl, "Status: Idle", 258)
 
@@ -3594,6 +3703,47 @@ local function bOpener(pFrame, sData)
 
     -- NATIVE MODE: the game's server-side Auto-Play places and opens the packs itself. We only choose which (max 8) and
     -- keep the list topped up as packs run out. Your own Auto-Play settings are put back when this stops.
+    local nativeOrig = nil
+    -- the plot limit counts bundles as several packs, so the game's own counter is used (not the list length)
+    -- the HUD's "X/Y" is the game's own number (X counts bundles as several packs, Y is the limit), so it is read first
+    local function hudPlaced()
+        local ok, n, m = pcall(function()
+            local lbl = LP.PlayerGui.HUD.Frame.PacksPlaced
+            local txt = string.gsub(stripTags(tostring(lbl.Text)), ",", "")
+            local a, b = string.match(txt, "(%d+)%s*/%s*(%d+)")
+            return tonumber(a), tonumber(b)
+        end)
+        if ok and n and m then return n, m end
+        return nil
+    end
+    local function capUnits()
+        local _, m = hudPlaced()
+        return m or tonumber(getLiveData("MaxPlacements")) or 100
+    end
+    -- the server's "max packs placed" notice, if it sends one, means: stop dropping now
+    local fullHintAt = -1e9
+    do
+        local nEvt = getRemote("Notify")
+        if nEvt then
+            nEvt.OnClientEvent:Connect(function(...)
+                for _, a in ipairs({...}) do
+                    if type(a) == "string" then
+                        local low = string.lower(a)
+                        if string.find(low, "max", 1, true) and string.find(low, "pack", 1, true) then fullHintAt = os.clock() end
+                    end
+                end
+            end)
+        end
+    end
+    local function placedUnits()
+        local hud = hudPlaced()
+        if hud then return hud end
+        local list = getLiveData("PacksPlaced")
+        if type(list) ~= "table" then return 0 end
+        local ok, n = pcall(function() return require(RS.Modules.Config.Core.CardConfig).GetNumPacksPlaced(list) end)
+        if ok and type(n) == "number" then return n end
+        return #list
+    end
     local function nativeRun(aQ)
         local function fire(...)
             local a = {...}
@@ -3605,12 +3755,17 @@ local function bOpener(pFrame, sData)
             return r
         end
         local function has(t, v) for _, x in ipairs(t) do if x == v then return true end end return false end
-        local function placedCount()
-            local p = getLiveData("PacksPlaced")
-            return type(p) == "table" and #p or 0
+        local function placedCount() return placedUnits() end
+        local origPacks, origPlace, origOpen
+        if nativeOrig then
+            -- resumed after a rejoin: the game still holds OUR settings, so use the player's originals saved earlier
+            origPacks, origPlace, origOpen = listCopy(nativeOrig.packs), nativeOrig.place == true, nativeOrig.open == true
+        else
+            origPacks = listCopy(getLiveData("AutoPlacePacks"))
+            origPlace, origOpen = getLiveData("AutoPlace") == true, getLiveData("AutoOpen") == true
+            nativeOrig = { packs = origPacks, place = origPlace, open = origOpen }
+            if SaveState then SaveState() end
         end
-        local origPacks = listCopy(getLiveData("AutoPlacePacks"))
-        local origPlace, origOpen = getLiveData("AutoPlace") == true, getLiveData("AutoOpen") == true
         local lastT = {}
         local function ensure(key, remoteName, want)
             if (getLiveData(key) == true) ~= want and os.clock() - (lastT[key] or -99) > 3 then
@@ -3620,7 +3775,7 @@ local function bOpener(pFrame, sData)
         end
         local idleSince, scanAt = nil, 0
         -- potions: fire a big burst when the plot is full, then let Auto Open work through the packs
-        local POT_BURST = 45
+        local POT_BURST = math.max(1, math.floor(tonumber(opPotNInp.Text) or 45))
         local armed, armedAt, lastPlaced, stable = true, 0, -1, 0
         local sawRise = false
         local function burst(why)
@@ -3649,7 +3804,7 @@ local function bOpener(pFrame, sData)
             ensure("AutoOpen", "ToggleAutoOpen", true)
             do
                 local pc = placedCount()
-                local cap = tonumber(getLiveData("MaxPlacements")) or 100
+                local cap = capUnits()
                 stable = (pc == lastPlaced and pc > 0) and stable + 1 or 0
                 if pc > lastPlaced and lastPlaced >= 0 then sawRise = true end
                 lastPlaced = pc
@@ -3683,6 +3838,7 @@ local function bOpener(pFrame, sData)
         lastT = {}
         ensure("AutoOpen", "ToggleAutoOpen", origOpen)
         rescanBag()
+        nativeOrig = nil
         if isOpener then
             isOpener = false
             sLbl.Text = "Finished Queue! (game Auto-Play settings restored)"
@@ -3691,6 +3847,238 @@ local function bOpener(pFrame, sData)
         else
             sLbl.Text = "Idle (game Auto-Play settings restored)"
         end
+    end
+
+    -- TELEPORT DROP: the server takes the pack position from where your character stands (the "Place" call carries only the
+    -- pack name), and it refuses spots that are off the board or too close to another pack. So each drop is: move, let the
+    -- server see the new position, "Place", then check the bag count to see if it worked. The wait before "Place" adapts:
+    -- shorter after every success, longer after a refusal. Spots that fail twice are skipped, and spots next to packs that are
+    -- already down are never tried. When the plot is full the potions go in and the packs are opened by walking back to them
+    -- (one stop opens every pack within reach), then the next batch is dropped.
+    local function tpDropRun(aQ)
+        local function fire(...)
+            local a = {...}
+            pcall(function() opCardEvt:FireServer(table.unpack(a)) end)
+        end
+        local function placedCount() return placedUnits() end
+        local char = LP.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local function finish(msg)
+            if isOpener then
+                isOpener = false
+                sLbl.Text = msg
+                opBtn.Text, opBtn.BackgroundColor3 = "Start Auto-Opener", C3(40,200,120)
+                if SaveState then SaveState() end
+            else
+                sLbl.Text = "Idle"
+            end
+        end
+        if not hrp then finish("No character found") return end
+        local baseCF = hrp.CFrame
+        local gridCF = baseCF * CFrame.new(0, 0, -40)
+        local COLS, SP, ROWS = 8, 9, 8
+        local cells = {}
+        for row = 0, ROWS - 1 do
+            for c = 0, COLS - 1 do
+                local col = (row % 2 == 0) and c or (COLS - 1 - c)
+                cells[#cells + 1] = { x = (col - (COLS - 1) / 2) * SP, z = (row - (ROWS - 1) / 2) * SP, bad = 0 }
+            end
+        end
+        local function packsFolder()
+            local plot = workspace.Plots and workspace.Plots:FindFirstChild(tostring(LP:GetAttribute("Plot")))
+            return plot and plot:FindFirstChild("Packs")
+        end
+        local function occupied()
+            local list = {}
+            pcall(function()
+                local f = packsFolder()
+                if f then
+                    for _, m in ipairs(f:GetChildren()) do
+                        local ok, p = pcall(function() return m:GetPivot().Position end)
+                        if ok and p then list[#list + 1] = p end
+                    end
+                end
+            end)
+            return list
+        end
+        local unitW = nil   -- how much one dropped item adds to the plot count (a bundle counts as several packs)
+        local spdMin = math.max(0.015, (tonumber(opSpdInp.Text) or 35) / 1000)
+        local settle = math.max(0.04, spdMin)
+        local oSettle = math.max(0.04, spdMin)
+        local cfmS = math.max(0.04, (tonumber(opCfmInp.Text) or 220) / 1000)
+        local capS = math.max(spdMin, (tonumber(opCapInp.Text) or 400) / 1000)
+        local upF = 1 - math.max(0.02, math.min(0.6, (tonumber(opUpInp.Text) or 20) / 100))
+        local backF = 1 + math.max(0.1, (tonumber(opBackInp.Text) or 35) / 100)
+        local reach = math.max(4, math.min(9.5, tonumber(opReachInp.Text) or 8.5))
+        local reach2 = reach * reach
+        local fails, totalPlaced, totalOpened, badReset = 0, 0, 0, os.clock()
+        local POT_BURST = math.max(1, math.floor(tonumber(opPotNInp.Text) or 45))
+        local armed, armedAt, armedPc = true, 0, 0
+        local function burst(why)
+            local potName = stripTags(opPotInp.Text)
+            if potName == "" or not opPotEvt then return end
+            sLbl.Text = "Plot " .. why .. " - firing " .. POT_BURST .. " potions..."
+            for i = 1, POT_BURST do
+                pcall(function() opPotEvt:FireServer("Apply10", potName) end)
+                if i % 5 == 0 then task.wait() end
+            end
+        end
+        -- one walk over the plot: each stop opens every ready pack within reach (prompt range is 10 studs)
+        local function openPass()
+            local f = packsFolder()
+            if not f then return 0 end
+            local list = {}
+            for _, m in ipairs(f:GetChildren()) do
+                for _, d in ipairs(m:GetDescendants()) do
+                    if d:IsA("ProximityPrompt") and d.Enabled then
+                        local part = d.Parent
+                        if part and part:IsA("Attachment") then part = part.Parent end
+                        if part and part:IsA("BasePart") then list[#list + 1] = { prompt = d, pos = part.Position, model = m, done = false } end
+                    end
+                end
+            end
+            table.sort(list, function(a, b)
+                if math.abs(a.pos.Z - b.pos.Z) > 3 then return a.pos.Z < b.pos.Z end
+                return a.pos.X < b.pos.X
+            end)
+            local opened = 0
+            for i, it in ipairs(list) do
+                if not isOpener then break end
+                if not it.done and it.model.Parent then
+                    local grp = {}
+                    for j = i, #list do
+                        local o = list[j]
+                        if not o.done and o.model.Parent then
+                            local dx, dz = o.pos.X - it.pos.X, o.pos.Z - it.pos.Z
+                            if dx * dx + dz * dz <= reach2 then grp[#grp + 1] = o end
+                        end
+                    end
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.CFrame = CFrame.new(it.pos.X, it.pos.Y + 3, it.pos.Z)
+                    task.wait(oSettle)
+                    for _, o in ipairs(grp) do
+                        o.done = true
+                        if fireproximityprompt then pcall(fireproximityprompt, o.prompt) end
+                    end
+                    local got, t0 = 0, os.clock()
+                    while os.clock() - t0 < math.max(0.15, cfmS) do
+                        got = 0
+                        for _, o in ipairs(grp) do if not o.model.Parent then got = got + 1 end end
+                        if got >= #grp then break end
+                        task.wait(0.03)
+                    end
+                    opened = opened + got
+                    if got > 0 then oSettle = math.max(spdMin, oSettle * upF) else oSettle = math.min(capS, oSettle * backF) end
+                    sLbl.Text = string.format("Opening | opened %d | left on plot %d | wait %dms", totalOpened + opened, placedCount(), math.floor(oSettle * 1000))
+                end
+            end
+            return opened
+        end
+        local idleSince
+        while isOpener and mFrame:IsDescendantOf(game) do
+            char = LP.Character
+            hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if not hrp then task.wait(1) else
+                if os.clock() - badReset > 30 then for _, c in ipairs(cells) do c.bad = 0 end badReset = os.clock() end
+                local item
+                for _, t in ipairs(aQ) do if getOwnedPackCount(t.Item) > 0 then item = t.Item break end end
+                local cap = capUnits()
+                local pc = placedCount()
+                local placedThis = 0
+                if item then
+                    ensureBundleEquipped(item, false)
+                    local room = cap - pc
+                    if room >= (unitW or 1) then
+                        local target = math.min(math.floor(room / (unitW or 1)), getOwnedPackCount(item), 30)
+                        local occ = occupied()
+                        local ownedStart = getOwnedPackCount(item)
+                        local function landed() return ownedStart - getOwnedPackCount(item) end
+                        for _, cell in ipairs(cells) do
+                            if not isOpener or placedThis >= target then break end
+                            -- re-check the room before every drop: the game's live count, our own running estimate, and the server's notice
+                            local est = math.max(placedCount(), pc + placedThis * (unitW or 1))
+                            if cap - est < (unitW or 1) or os.clock() - fullHintAt < 4 then break end
+                            if cell.bad < 2 then
+                                local cf = gridCF * CFrame.new(cell.x, 0, cell.z)
+                                local pos = cf.Position
+                                local blocked = false
+                                for _, op in ipairs(occ) do
+                                    local dx, dz = pos.X - op.X, pos.Z - op.Z
+                                    if dx * dx + dz * dz < 72 then blocked = true break end
+                                end
+                                if not blocked then
+                                    hrp.AssemblyLinearVelocity = Vector3.zero
+                                    hrp.CFrame = cf
+                                    task.wait(settle)
+                                    local l0 = landed()
+                                    fire("Place", item)
+                                    local ok, t0 = false, os.clock()
+                                    while os.clock() - t0 < cfmS do
+                                        if landed() > l0 then ok = true break end
+                                        task.wait()
+                                    end
+                                    -- drops confirmed late still count: the owned-count drop is the truth
+                                    if not ok and landed() > l0 then ok = true end
+                                    if ok then
+                                        if not unitW then
+                                            -- learn the weight from the first drop: wait for the game's count to move
+                                            local w0 = os.clock()
+                                            while os.clock() - w0 < 1 and placedCount() <= pc do task.wait() end
+                                            unitW = math.max(1, placedCount() - pc)
+                                        end
+                                        local nowL = math.max(landed(), placedThis + 1)
+                                        totalPlaced = totalPlaced + (nowL - placedThis)
+                                        placedThis, fails = nowL, 0
+                                        occ[#occ + 1] = pos
+                                        settle = math.max(spdMin, settle * upF)
+                                    else
+                                        cell.bad = cell.bad + 1
+                                        fails = fails + 1
+                                        settle = math.min(capS, settle * backF)
+                                        if fails % 6 == 0 then ensureBundleEquipped(item, true) end
+                                    end
+                                    sLbl.Text = string.format("Dropping %s | placed %d | plot %d/%d | wait %dms | refused in a row: %d", item, totalPlaced, pc + placedThis * (unitW or 1), cap, math.floor(settle * 1000), fails)
+                                    if fails >= 25 then
+                                        hrp.CFrame = baseCF
+                                        finish("Too many refused drops - stopped. Stand near the middle of your board and try again.")
+                                        return
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                pc = placedCount()
+                local full = (cap - pc) < (unitW or 1) or os.clock() - fullHintAt < 4
+                if not item and pc == 0 then break end
+                -- full plot, no free spot, or queue finished: potions, then walk back and open everything that is ready
+                if pc > 0 and (full or placedThis == 0 or not item) then
+                    if armed then
+                        burst(pc .. "/" .. cap)
+                        armed, armedAt, armedPc = false, os.clock(), pc
+                    elseif pc <= armedPc * 0.5 or os.clock() - armedAt > 60 then
+                        armed = true
+                    end
+                    local stalls, t0 = 0, os.clock()
+                    while isOpener and placedCount() > 0 and stalls < 3 and os.clock() - t0 < 40 do
+                        local n = openPass()
+                        totalOpened = totalOpened + n
+                        if n == 0 then stalls = stalls + 1 task.wait(1) else stalls = 0 end
+                    end
+                    if not armed and (placedCount() <= armedPc * 0.5 or os.clock() - armedAt > 60) then armed = true end
+                    if not item then
+                        idleSince = idleSince or os.clock()
+                        if os.clock() - idleSince > 60 then break end
+                    end
+                end
+                if hrp then hrp.CFrame = baseCF end
+                rescanBag()
+                task.wait(placedThis > 0 and 0.05 or (tonumber(opDelInp.Text) or 0.2))
+            end
+        end
+        if hrp then hrp.CFrame = baseCF end
+        rescanBag()
+        finish("Finished Queue! (placed " .. totalPlaced .. ", opened " .. totalOpened .. ")")
     end
 
     local function setOpenerRunning(state)
@@ -3720,7 +4108,11 @@ local function bOpener(pFrame, sData)
         local aQ = buildQ()
         if #aQ == 0 then isOpener = false sLbl.Text = "ERR: NO BUNDLES QUEUED" opBtn.Text, opBtn.BackgroundColor3 = "Start Auto-Opener", C3(40,200,120) if SaveState then SaveState() end return end
 
-        if nativeOn and opCardEvt and getLiveData("GamepassValues", "AutoPlay") == true then
+        if tpDropOn and opCardEvt and getLiveData("GamepassValues", "AutoPlay") == true then
+            if SaveState then SaveState() end
+            task.spawn(tpDropRun, aQ)
+            return
+        elseif nativeOn and opCardEvt and getLiveData("GamepassValues", "AutoPlay") == true then
             if SaveState then SaveState() end
             task.spawn(nativeRun, aQ)
             return
@@ -3934,14 +4326,25 @@ local function bOpener(pFrame, sData)
     end
     opBtn.MouseButton1Click:Connect(function() setOpenerRunning(not isOpener) if SaveState then SaveState() end end)
 
-    OpenerAPI.GetConfig = function() return {potion = opPotInp.Text, amt = opAmtInp.Text, spd = opSpdInp.Text, delay = opDelInp.Text, bundlesOnly = bundlesOnly, mutFilter = mutFilterInp.Text, failQ = failQ, native = nativeOn} end
+    OpenerAPI.GetConfig = function() return {potion = opPotInp.Text, amt = opAmtInp.Text, spd = opSpdInp.Text, delay = opDelInp.Text, cfm = opCfmInp.Text, cap = opCapInp.Text, up = opUpInp.Text, back = opBackInp.Text, reach = opReachInp.Text, potn = opPotNInp.Text, bundlesOnly = bundlesOnly, mutFilter = mutFilterInp.Text, failQ = failQ, native = nativeOn, tpdrop = tpDropOn} end
     OpenerAPI.LoadConfig = function(cfg)
         if type(cfg) ~= "table" then return end
         if cfg.potion then opPotInp.Text = tostring(cfg.potion) end
         if cfg.amt then opAmtInp.Text = tostring(cfg.amt) end
         if cfg.spd then opSpdInp.Text = tostring(cfg.spd) end
         if cfg.delay then opDelInp.Text = tostring(cfg.delay) end
+        if cfg.cfm then opCfmInp.Text = tostring(cfg.cfm) end
+        if cfg.cap then opCapInp.Text = tostring(cfg.cap) end
+        if cfg.up then opUpInp.Text = tostring(cfg.up) end
+        if cfg.back then opBackInp.Text = tostring(cfg.back) end
+        if cfg.reach then opReachInp.Text = tostring(cfg.reach) end
+        if cfg.potn then opPotNInp.Text = tostring(cfg.potn) end
         for _, o in ipairs(MUT_OPTS) do if cfg.mutFilter == o then mutFilterInp.Text = o end end
+        if cfg.tpdrop ~= nil then
+            tpDropOn = cfg.tpdrop == true
+            tpBtn.Text = (tpDropOn and "[X] " or "[ ] ") .. TPDROP_TXT
+            tpBtn.BackgroundColor3 = tpDropOn and C3(40,200,120) or C3(50,50,50)
+        end
         if cfg.native ~= nil then
             nativeOn = cfg.native == true
             nativeBtn.Text = (nativeOn and "[X] " or "[ ] ") .. NATIVE_TXT
@@ -3962,10 +4365,11 @@ local function bOpener(pFrame, sData)
         for _, pD in pairs(SData) do
             for bN, isS in pairs(pD.items) do if isS then table.insert(checked, bN) end end
         end
-        return {isO = isOpener or Resume.pending.opener == true, items = checked}
+        return {isO = isOpener or Resume.pending.opener == true, items = checked, nativeOrig = nativeOrig}
     end
     OpenerAPI.LoadState = function(st)
         if type(st) ~= "table" then return end
+        if type(st.nativeOrig) == "table" and st.isO then nativeOrig = st.nativeOrig end
         local lookup = {} for _, bN in ipairs(st.items or {}) do lookup[bN] = true end
         for pN, pD in pairs(SData) do
             local anySelected = false
@@ -5327,6 +5731,308 @@ local function buildVoyage(parent)
 end
 buildVoyage(voyFrame)
 
+local XmasAPI = {}
+local function buildXmas(parent)
+    local page = DS.page(parent)
+    local card = DS.card(page, "Xmas Event", "Teleports into the Xmas world, keeps Auto Battle (AFK) on, walks back and forth through all zones with equal W/S timing (no teleport-back), and breaks active gifts in range.", 1)
+    local runBtn = DS.btn(card, "Start Xmas Farm", "ok", 1, 40)
+    local stat = DS.status(card, "Status: Off", 2)
+    local battleBtn = DS.switch(card, "[X] Auto Battle (Xmas AFK)", 3)
+    local wsBtn = DS.switch(card, "[X] Walk All Zones (Equal W / S)", 4)
+    local walkInp = DS.slider(card, "Walk time each way (W = S)", 2, 45, 1, 12, 5, " s", function() if SaveConfig then SaveConfig() end end)
+    local giftBtn = DS.switch(card, "[X] Auto Collect / Break Gifts", 6)
+    local enterBtn = DS.switch(card, "[X] Auto-Enter Xmas World (Teleport Button)", 7)
+    local claimBtn = DS.switch(card, "[ ] Auto-Claim Xmas XP Rewards", 8)
+    local syncBtn = DS.btn(card, "Sync Gifts Now", "info", 9, 30)
+
+    local running, runId = false, 0
+    local cfg = { battle = true, gifts = true, enter = true, ws = true, claim = false }
+    local st = { giftsBroken = 0, last = "-", note = "Idle", dir = "-" }
+
+    local L_BAT = "Auto Battle (Xmas AFK)"
+    local L_GIFT = "Auto Collect / Break Gifts"
+    local L_ENT = "Auto-Enter Xmas World (Teleport Button)"
+    local L_WS = "Walk All Zones (Equal W / S)"
+    local L_CLM = "Auto-Claim Xmas XP Rewards"
+
+    local function paint(btn, label, v)
+        btn.Text = (v and "[X] " or "[ ] ") .. label
+        btn.BackgroundColor3 = v and C3(40, 200, 120) or C3(50, 50, 50)
+    end
+
+    local function releaseKeys()
+        pcall(function()
+            VIM:SendKeyEvent(false, Enum.KeyCode.W, false, game)
+            VIM:SendKeyEvent(false, Enum.KeyCode.S, false, game)
+        end)
+    end
+
+    local xShop, xCfg
+    local function getHandler()
+        if xShop == nil then
+            local ok, m = pcall(function() return require(RS.Client.UI.XmasShopHandler) end)
+            xShop = (ok and type(m) == "table") and m or false
+        end
+        return xShop or nil
+    end
+    local function getXmasConfig()
+        if xCfg == nil then
+            local ok, m = pcall(function() return require(RS.Modules.Config.Core.XmasConfig) end)
+            xCfg = (ok and type(m) == "table") and m or false
+        end
+        return xCfg or nil
+    end
+
+    local xmasEvent = getRemote("XmasEvent")
+    local xmasGift = getRemote("XmasGift")
+    local xmasTeleport = getRemote("XmasTeleport")
+
+    local function rootPart()
+        local c = LP.Character
+        return c and (c:FindFirstChild("HumanoidRootPart") or c.PrimaryPart)
+    end
+
+    local function inXmasWorld()
+        local h = getHandler()
+        return (h and h.InWorld == true) or LP:GetAttribute("InXmas") == true
+    end
+
+    local function getActiveGifts()
+        local xMap = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Xmas")
+        local folder = xMap and xMap:FindFirstChild("ActiveGifts")
+        if not folder then return {} end
+        local list = {}
+        local hrp = rootPart()
+        local pos = hrp and hrp.Position
+        for _, m in ipairs(folder:GetChildren()) do
+            if m:IsA("Model") then
+                local hp = tonumber(m:GetAttribute("GiftHealth")) or 0
+                local gid = m:GetAttribute("GiftId")
+                if hp > 0 and gid ~= nil then
+                    local ok, pivot = pcall(function() return m:GetPivot() end)
+                    if ok and pivot then
+                        local dist = pos and (pos - pivot.Position).Magnitude or math.huge
+                        list[#list + 1] = { model = m, id = gid, hp = hp, cf = pivot, dist = dist }
+                    end
+                end
+            end
+        end
+        table.sort(list, function(a, b) return a.dist < b.dist end)
+        return list
+    end
+
+    local lastClaimAt = 0
+    local function tryClaimRewards()
+        if not cfg.claim or not xmasEvent or os.clock() - lastClaimAt < 10 then return end
+        local xc = getXmasConfig()
+        if not xc or type(xc.Rewards) ~= "table" then return end
+        local xp = tonumber(getLiveData("XmasXP")) or 0
+        local minXp = (xc.Data and tonumber(xc.Data.MinXPToClaim)) or 100
+        if xp < minXp then return end
+        local claimed = getLiveData("XmasRewards")
+        local done = {}
+        if type(claimed) == "table" then
+            for _, idx in pairs(claimed) do done[tonumber(idx) or idx] = true end
+        end
+        lastClaimAt = os.clock()
+        for i, rw in ipairs(xc.Rewards) do
+            if not done[i] and xp >= (tonumber(rw.XP) or math.huge) then
+                pcall(function() xmasEvent:FireServer("ClaimReward", i) end)
+                task.wait(0.2)
+            end
+        end
+    end
+
+    if xmasGift then
+        xmasGift.OnClientEvent:Connect(function(action, gid)
+            if running and action == "Broken" and gid ~= nil then
+                st.giftsBroken = st.giftsBroken + 1
+                st.last = os.date("%H:%M:%S") .. " Broke Gift #" .. tostring(gid)
+            end
+        end)
+    end
+
+    local function refresh()
+        local tokens = tonumber(getLiveData("XmasTokens")) or 0
+        local kills = tonumber(getLiveData("XmasKills")) or 0
+        local giftActive = workspace:GetAttribute("XmasGiftActive") == true
+        local lines = {
+            "Status: " .. (running and "Running" or "Off") .. "  |  " .. st.note,
+            string.format("In Xmas World: %s  |  Walk: %s  |  Gift Event: %s", inXmasWorld() and "Yes" or "No", st.dir, giftActive and "ACTIVE" or "Waiting"),
+            string.format("Xmas Tokens: %s  |  Kills: %s  |  Gifts Broken: %d", tostring(tokens), tostring(kills), st.giftsBroken),
+            "Last: " .. st.last
+        }
+        stat.Text = table.concat(lines, "\n")
+    end
+
+    local function holdKey(keyCode, label, duration, me)
+        st.dir = label
+        pcall(function() VIM:SendKeyEvent(true, keyCode, false, game) end)
+        local t0 = os.clock()
+        while running and runId == me and cfg.ws and inXmasWorld() and mFrame:IsDescendantOf(game) and (os.clock() - t0) < duration do
+            task.wait(0.05)
+        end
+        pcall(function() VIM:SendKeyEvent(false, keyCode, false, game) end)
+    end
+
+    local function setRunning(v)
+        running = v and true or false
+        runId = runId + 1
+        local me = runId
+        runBtn.Text = running and "Stop Xmas Farm" or "Start Xmas Farm"
+        runBtn.BackgroundColor3 = running and T.danger or T.ok
+        if not running then
+            releaseKeys()
+            st.note, st.dir = "Idle", "-"
+            local h = getHandler()
+            if h and h.AutoAttack then pcall(h.SetAutoAttack, false) end
+            refresh()
+            return
+        end
+
+        -- Equal W / S zone patrol loop (no teleporting back)
+        task.spawn(function()
+            while running and runId == me and mFrame:IsDescendantOf(game) do
+                if cfg.ws and inXmasWorld() then
+                    local dur = math.max(1, tonumber(walkInp.Text) or 12)
+                    holdKey(Enum.KeyCode.W, string.format("W (%ds)", dur), dur, me)
+                    if not (running and runId == me and cfg.ws and inXmasWorld()) then break end
+                    task.wait(0.2)
+                    holdKey(Enum.KeyCode.S, string.format("S (%ds)", dur), dur, me)
+                    if not (running and runId == me and cfg.ws and inXmasWorld()) then break end
+                    task.wait(0.2)
+                else
+                    releaseKeys()
+                    st.dir = "-"
+                    task.wait(0.5)
+                end
+            end
+            releaseKeys()
+            st.dir = "-"
+        end)
+
+        -- Main Xmas battle / gift sync / auto-enter loop
+        task.spawn(function()
+            local lastSync = 0
+            local lastGiftAtkId, lastGiftAtkAt = nil, 0
+            while running and runId == me and mFrame:IsDescendantOf(game) do
+                pcall(function()
+                    local h = getHandler()
+                    if not inXmasWorld() then
+                        if cfg.enter then
+                            st.note = "Teleporting to Xmas World..."
+                            if xmasTeleport then
+                                pcall(function() xmasTeleport:FireServer() end)
+                            elseif h and type(h.EnterFromButton) == "function" then
+                                pcall(h.EnterFromButton)
+                            elseif h and type(h.EnterXmas) == "function" then
+                                pcall(h.EnterXmas)
+                            elseif xmasEvent then
+                                pcall(function() xmasEvent:FireServer("Enter") end)
+                            end
+                            task.wait(3.5)
+                        else
+                            st.note = "Waiting to enter Xmas World"
+                            task.wait(1)
+                        end
+                        return
+                    end
+
+                    if cfg.battle and h and not h.AutoAttack then
+                        pcall(h.SetAutoAttack, true)
+                    end
+
+                    tryClaimRewards()
+
+                    local giftEventOn = workspace:GetAttribute("XmasGiftActive") == true
+                    if cfg.gifts and giftEventOn then
+                        if os.clock() - lastSync > 5 then
+                            lastSync = os.clock()
+                            if xmasGift then pcall(function() xmasGift:FireServer("Sync") end) end
+                        end
+
+                        local gifts = getActiveGifts()
+                        local near = gifts[1]
+                        if near and near.dist <= 55 then
+                            if lastGiftAtkId ~= near.id or os.clock() - lastGiftAtkAt > 2 then
+                                lastGiftAtkId, lastGiftAtkAt = near.id, os.clock()
+                                if xmasGift then pcall(function() xmasGift:FireServer("Attack", near.id) end) end
+                            end
+                            st.note = string.format("Attacking nearby Gift #%s (HP: %d)", tostring(near.id), math.floor(near.hp))
+                        else
+                            st.note = cfg.ws and "Walking zones (Gift event active)" or "Auto-Battling (Gift event active)"
+                        end
+                    else
+                        lastGiftAtkId = nil
+                        st.note = cfg.ws and "Walking all zones with Auto AFK" or (cfg.battle and "Auto-Battling enemies" or "Idle in Xmas World")
+                    end
+                end)
+                pcall(refresh)
+                task.wait(0.5)
+            end
+        end)
+    end
+
+    runBtn.MouseButton1Click:Connect(function() setRunning(not running) if SaveState then SaveState() end end)
+    battleBtn.MouseButton1Click:Connect(function() cfg.battle = not cfg.battle paint(battleBtn, L_BAT, cfg.battle) if SaveConfig then SaveConfig() end end)
+    giftBtn.MouseButton1Click:Connect(function() cfg.gifts = not cfg.gifts paint(giftBtn, L_GIFT, cfg.gifts) if SaveConfig then SaveConfig() end end)
+    enterBtn.MouseButton1Click:Connect(function() cfg.enter = not cfg.enter paint(enterBtn, L_ENT, cfg.enter) if SaveConfig then SaveConfig() end end)
+    wsBtn.MouseButton1Click:Connect(function()
+        cfg.ws = not cfg.ws
+        paint(wsBtn, L_WS, cfg.ws)
+        if not cfg.ws then releaseKeys() end
+        if SaveConfig then SaveConfig() end
+    end)
+    claimBtn.MouseButton1Click:Connect(function() cfg.claim = not cfg.claim paint(claimBtn, L_CLM, cfg.claim) if SaveConfig then SaveConfig() end end)
+    syncBtn.MouseButton1Click:Connect(function()
+        if xmasGift then pcall(function() xmasGift:FireServer("Sync") end) end
+        st.last = os.date("%H:%M:%S") .. " Sent Gift Sync"
+        refresh()
+    end)
+
+    task.spawn(function()
+        while mFrame:IsDescendantOf(game) do
+            if parent.Visible then pcall(refresh) end
+            task.wait(1)
+        end
+        releaseKeys()
+    end)
+
+    XmasAPI.GetConfig = function() return { battle = cfg.battle, gifts = cfg.gifts, enter = cfg.enter, ws = cfg.ws, walkSec = walkInp.Text, claim = cfg.claim } end
+    XmasAPI.LoadConfig = function(c)
+        if type(c) ~= "table" then return end
+        if c.battle ~= nil then cfg.battle = c.battle == true end
+        if c.gifts ~= nil then cfg.gifts = c.gifts == true end
+        if c.enter ~= nil then cfg.enter = c.enter == true end
+        if c.ws ~= nil then cfg.ws = c.ws == true end
+        if c.walkSec then walkInp.Text = tostring(c.walkSec) end
+        if c.claim ~= nil then cfg.claim = c.claim == true end
+        paint(battleBtn, L_BAT, cfg.battle)
+        paint(giftBtn, L_GIFT, cfg.gifts)
+        paint(enterBtn, L_ENT, cfg.enter)
+        paint(wsBtn, L_WS, cfg.ws)
+        paint(claimBtn, L_CLM, cfg.claim)
+    end
+    XmasAPI.GetState = function() return { on = running or Resume.pending.xmas == true } end
+    XmasAPI.LoadState = function(s)
+        if type(s) ~= "table" then return end
+        if s.on == true and not running then
+            Resume.start("xmas", function() return running end, function() if not running then setRunning(true) end end)
+        elseif s.on == false then
+            Resume.cancel("xmas")
+            if running then setRunning(false) end
+        end
+    end
+
+    paint(battleBtn, L_BAT, cfg.battle)
+    paint(giftBtn, L_GIFT, cfg.gifts)
+    paint(enterBtn, L_ENT, cfg.enter)
+    paint(wsBtn, L_WS, cfg.ws)
+    paint(claimBtn, L_CLM, cfg.claim)
+    setRunning(false)
+end
+buildXmas(xmasFrame)
+
 -- ==========================================
 -- 10. SETTINGS TAB & AUTO-SYNC ENGINE
 -- ==========================================
@@ -5442,6 +6148,7 @@ function Persist.buildConfig()
         exchange = Persist.safe(ExchangeAPI.GetConfig),
         collect = Persist.safe(CollectAPI.GetConfig),
         voyage = Persist.safe(VoyageAPI.GetConfig),
+        xmas = Persist.safe(XmasAPI.GetConfig),
     }
 end
 
@@ -5459,6 +6166,7 @@ function Persist.buildState()
         fig = Persist.safe(FigurineAPI.GetState),
         exchange = Persist.safe(ExchangeAPI.GetState),
         voyage = Persist.safe(VoyageAPI.GetState),
+        xmas = Persist.safe(XmasAPI.GetState),
     }
 end
 
@@ -5494,13 +6202,14 @@ function Persist.startAutosave()
 end
 
 rstBtn.MouseButton1Click:Connect(function()
-    for _, l in ipairs({ "grader", "tower", "opener", "fig", "exchange", "voyage", "raid" }) do Resume.cancel(l) end
+    for _, l in ipairs({ "grader", "tower", "opener", "fig", "exchange", "voyage", "xmas", "raid" }) do Resume.cancel(l) end
     Persist.safe(GraderAPI.LoadState, {isG = false, items = {}})
     Persist.safe(TowerAPI.LoadState, {isT = false, items = {}})
     Persist.safe(OpenerAPI.LoadState, {isO = false, items = {}})
     Persist.safe(FigurineAPI.LoadState, {isF = false, items = {}})
     Persist.safe(ExchangeAPI.LoadState, {on = false})
     Persist.safe(VoyageAPI.LoadState, {on = false})
+    Persist.safe(XmasAPI.LoadState, {on = false})
     Persist.safe(setMarketBuyState, false)
     Persist.safe(setRaidState, false)
     Persist.safe(Persist.loadRaid, {running = false, packs = {}})
@@ -5546,6 +6255,7 @@ local function InitAccountFiles()
         try("exchange config", function() if cfg.exchange then ExchangeAPI.LoadConfig(cfg.exchange) end end)
         try("collect config", function() if cfg.collect then CollectAPI.LoadConfig(cfg.collect) end end)
         try("voyage config", function() if cfg.voyage then VoyageAPI.LoadConfig(cfg.voyage) end end)
+        try("xmas config", function() if cfg.xmas then XmasAPI.LoadConfig(cfg.xmas) end end)
     end
 
     Persist.loadingCfg = false
@@ -5568,6 +6278,7 @@ local function InitAccountFiles()
             try("star trial", function() if st.star then StarAPI.LoadState(st.star) end end)
             try("exchange", function() if st.exchange then ExchangeAPI.LoadState(st.exchange) end end)
             try("voyage", function() if st.voyage then VoyageAPI.LoadState(st.voyage) end end)
+            try("xmas", function() if st.xmas then XmasAPI.LoadState(st.xmas) end end)
             try("raid", function() if st.raid then Persist.loadRaid(st.raid) end end)
             task.wait(6)
         else
